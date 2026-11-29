@@ -1,5 +1,7 @@
 # AlphaTensor
 
+[**简体中文**](README.zh.md) | **English**
+
 This is code accompanying the publication
 
 > Fawzi, A. et al. [Discovering faster matrix multiplication algorithms with
