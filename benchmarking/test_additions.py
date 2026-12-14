@@ -141,7 +141,8 @@ class IntegerExactnessTest(absltest.TestCase):
       b = utils.block_split(jnp.asarray(full_b), 4, 4)
       for name, factory in _FACTORIZATIONS.items():
         arms = [{}]
-        if 'shared_additions' in utils.algorithm_from_factors.__code__.co_varnames:
+        code = utils.algorithm_from_factors.__code__
+        if 'shared_additions' in code.co_varnames:
           arms.append({'shared_additions': False})
         for kwargs in arms:
           with self.subTest(name=name, **kwargs):
