@@ -24,6 +24,8 @@ import jax.numpy as jnp
 import numpy as np
 import tree
 
+from alphatensor.benchmarking import additions
+
 BlockMatrix = List[List[jnp.ndarray]]
 
 
@@ -54,9 +56,11 @@ def get_matrix_multiplication_tensor(n: int) -> np.ndarray:
   return result
 
 
-def algorithm_from_factors(
+def _flat_algorithm_from_factors(
     factors: np.ndarray) -> Callable[[BlockMatrix, BlockMatrix], BlockMatrix]:
   """Returns a JAX function implementing the algorithm described by `factors`.
+
+  Every linear form is computed term by term, without sharing sub-sums.
 
   Args:
     factors: Matricized factorization of a matrix multiplication tensor, i.e.
@@ -112,6 +116,68 @@ def algorithm_from_factors(
             else:
               result[i][k] += curr
     return result
+
+  return f
+
+
+def algorithm_from_factors(
+    factors: np.ndarray,
+    shared_additions: bool = True,
+) -> Callable[[BlockMatrix, BlockMatrix], BlockMatrix]:
+  """Returns a JAX function implementing the algorithm described by `factors`.
+
+  By default the 49 left operands, 49 right operands and 16 output blocks are
+  computed by straight-line programs of block additions and subtractions that
+  share common sub-sums (see `additions.py`). For the factorizations in this
+  repository this needs 168 (AlphaTensor GPU), 209 (Strassen^2) and 211
+  (AlphaTensor TPU) block additions instead of 474, 318 and 318, and no scalar
+  multiplications. The linear forms, and so the algorithm, are the same.
+
+  Args:
+    factors: Matricized factorization of a matrix multiplication tensor, i.e.
+      an array of shape [3, n, n, rank].
+    shared_additions: If False, or if some factor entry is not in {-1, 0, 1},
+      every linear form is computed term by term.
+  Returns:
+    Function, which given two block matrices `a` and `b` returns the block
+    matrix `c` given by `c = a @ b`.
+  """
+  assert factors[0].shape[0] == factors[1].shape[0]
+  assert factors[1].shape[0] == factors[2].shape[0]
+  if not shared_additions or not all(
+      np.all(np.isin(f, (-1, 0, 1))) for f in factors):
+    return _flat_algorithm_from_factors(factors)
+
+  u, v, w = [np.asarray(f) for f in factors]
+  n = int(np.sqrt(u.shape[0]))
+  rank = u.shape[-1]
+  # The factors are for the transposed (symmetrized) matrix multiplication
+  # tensor. So to use the factors, we need to transpose back.
+  w = w.reshape(n, n, rank).transpose(1, 0, 2).reshape(n * n, rank)
+
+  program_u = additions.greedy_program(u.T)
+  program_v = additions.greedy_program(v.T)
+  # The operand programs may leave a sign on a product. Since
+  # (-u) x (-v) x w = u x v x w, the sign is folded into the column of `w`, so
+  # that no block is ever negated.
+  sigma = additions.output_signs(program_u) * additions.output_signs(program_v)
+  folded_w = w * sigma[None, :]
+  program_w = additions.greedy_program(folded_w)
+  np.testing.assert_array_equal(additions.expand(program_u), u.T)
+  np.testing.assert_array_equal(additions.expand(program_v), v.T)
+  np.testing.assert_array_equal(additions.expand(program_w), folded_w)
+  if not np.all(additions.output_signs(program_w) == 1):
+    # Not the case for any factorization in this repository.
+    return _flat_algorithm_from_factors(factors)
+
+  def f(a: BlockMatrix, b: BlockMatrix) -> BlockMatrix:
+    """Multiplies block matrices `a` and `b`."""
+    n = len(a)
+    left = additions.apply_program(program_u, [x for row in a for x in row])
+    right = additions.apply_program(program_v, [x for row in b for x in row])
+    products = [l @ r for l, r in zip(left, right)]
+    c = additions.apply_program(program_w, products)
+    return [[c[i * n + k] for k in range(n)] for i in range(n)]
 
   return f
 
